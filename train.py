@@ -1,6 +1,3 @@
-# =============================
-# BEGIN: train_qaoa_rl.py
-# =============================
 import os
 import time
 import math
@@ -10,8 +7,8 @@ import numpy as np
 import torch
 from tqdm import trange
 
+from envs.qaoa_env import QAOAParamEnv, QAOAEnvConfig, QAOAOneShotEnv
 from utils.graph import erdos_renyi, ring
-from envs.qaoa_env import QAOAParamEnv, QAOAEnvConfig
 from algos.thing import PPOAgent, PPOConfig
 from utils.noise import make_depolarizing_noise
 from utils.thisthing import qaoa_energy
@@ -45,8 +42,10 @@ def make_graph(edges: str, n: int, prob: float, seed: int | None):
 @click.option('--step_scale', type=float, default=0.1)
 @click.option('--clip_params/--no-clip_params', default=True)
 @click.option('--use_aer/--no-aer', default=False)
+@click.option('--oneshot/--no-oneshot', default=True)
+
 def main(n, p, edges, prob, episodes, horizon, seed, lr, wandb, device, noise, shots, save,
-         eval_every, er_trials, step_scale, clip_params, use_aer):
+         eval_every, er_trials, step_scale, clip_params, use_aer, oneshot):
     try:
         import wandb as _wandb
         WANDB_OK = bool(wandb)
@@ -62,98 +61,122 @@ def main(n, p, edges, prob, episodes, horizon, seed, lr, wandb, device, noise, s
         kind, val = noise.split(':')
         if kind == 'depol':
             nm = make_depolarizing_noise(float(val))
-    env = QAOAParamEnv(QAOAEnvConfig(graph=graph, p=p, max_steps=horizon,
-                                     step_scale=step_scale, clip_params=clip_params,
-                                     use_aer=use_aer, noise=nm, shots=(shots or None)))
+    cfg = QAOAEnvConfig(
+        graph=graph, p=p, max_steps=horizon,
+        step_scale=step_scale, clip_params=clip_params,
+        use_aer=use_aer, noise=nm, shots=(shots or None)
+        )
+    env = QAOAOneShotEnv(cfg) if oneshot else QAOAParamEnv(cfg)
+    if oneshot:
+        obs_dim = 1
+        act_dim = 2*p
+        horizon = 1
+    else:
+        obs_dim = 2*p
+        act_dim = 2*p
 
-    obs_dim = 4*p
-    act_dim = 2*p
     agent = PPOAgent(PPOConfig(
-                    obs_dim=obs_dim, 
-                    act_dim=act_dim, 
-                    lr=lr, 
-                    epochs=20, 
-                    minibatch=1024,
-                    ent_coef=0.01
-                    ), 
-                device=device)
+                    obs_dim=obs_dim,
+                    act_dim=act_dim,
+                    lr=lr,
+                    epochs=30,
+                    minibatch=256,
+                    ent_coef=0.02
+                    ),
+                device=device
+            )
+
 
     rng = np.random.default_rng(seed)
 
-    def rollout():
+    def rollout(target_batch=2048):
         obs_buf, act_buf, rew_buf, val_buf, logp_buf, done_buf = [], [], [], [], [], []
-        obs, _ = env.reset(seed=int(rng.integers(0, int(1e9))))
+        samples = 0
         min_energy = float('inf')
-        for t in range(horizon):
-            ot = torch.as_tensor(obs, dtype=torch.float32, device=device).unsqueeze(0)
-            with torch.no_grad():
-                act, logp, _, _ = agent.act(ot)
-                val = agent.value(ot)
-            act_np = act.squeeze(0).cpu().numpy()
-            next_obs, rew, term, trunc, info = env.step(act_np)
-            if "energy" in info:
-                min_energy = min(min_energy, info["energy"])
-            obs_buf.append(obs)
-            act_buf.append(act_np)
-            rew_buf.append(rew)
-            val_buf.append(float(val.item()))
-            logp_buf.append(float(logp.item()))
-            done_buf.append(term or trunc)
-            obs = next_obs
-            if term or trunc:
-                break
-        # GAE advantages
+
+        while samples < target_batch:
+            obs, _ = env.reset(seed=int(rng.integers(0, 1_000_000_000)))
+            for t in range(env.cfg.max_steps):
+                ot = torch.as_tensor(obs, dtype=torch.float32, device=device).unsqueeze(0)
+                with torch.no_grad():
+                    act, logp, _, _ = agent.act(ot)
+                    val = agent.value(ot)
+                act_np = act.squeeze(0).cpu().numpy()
+                next_obs, rew, term, trunc, info = env.step(act_np)
+
+                obs_buf.append(obs)
+                act_buf.append(act_np)
+                rew_buf.append(rew)
+                val_buf.append(float(val.item()))
+                logp_buf.append(float(logp.item()))
+                done = term or trunc
+                done_buf.append(done)
+
+                if "energy" in info:
+                    min_energy = min(min_energy, info["energy"])
+
+                obs = next_obs
+                samples += 1
+                if done:
+                    break
+
         adv_buf, ret_buf = [], []
-        last_val = 0.0
         last_adv = 0.0
         gamma, lam = 0.99, 0.95
+        next_vals = val_buf[1:] + [0.0]
         for t in reversed(range(len(rew_buf))):
-            next_val = last_val if done_buf[t] else val_buf[t+1] if t+1 < len(val_buf) else 0.0
-            delta = rew_buf[t] + gamma * next_val - val_buf[t]
-            last_adv = delta + gamma * lam * (0.0 if done_buf[t] else last_adv)
+            delta = rew_buf[t] + gamma * next_vals[t] - val_buf[t]
+            last_adv = delta + gamma * lam * last_adv * (0.0 if done_buf[t] else 1.0)
             adv_buf.append(last_adv)
             ret_buf.append(last_adv + val_buf[t])
         adv_buf.reverse(); ret_buf.reverse()
+
         buf = {
             'obs': np.array(obs_buf, dtype=np.float32),
             'act': np.array(act_buf, dtype=np.float32),
             'adv': np.array(adv_buf, dtype=np.float32),
             'ret': np.array(ret_buf, dtype=np.float32),
-            'logp': np.array(logp_buf, dtype=np.float32)
+            'logp': np.array(logp_buf, dtype=np.float32),
         }
-        return buf, info, {"min_energy": min_energy}
+        return buf, {"min_energy": min_energy}
+
 
     os.makedirs(os.path.dirname(save), exist_ok=True)
 
     best_energy = float('inf')
     for ep in trange(episodes, desc="Training"):
-        buf, info, temp = rollout()
-        minEnergy = temp["min_energy"]
+        buf, info = rollout(target_batch=2048)
+        minEnergy = info["min_energy"]
         agent.update(buf)
-        # quick eval on fresh reset
         if (ep+1) % eval_every == 0:
             eval_e = evaluate_agent(env, agent, tries=er_trials, device=device)
             best_energy = min(best_energy, eval_e)
             if WANDB_OK:
                 _wandb.log({"eval_energy": eval_e, "best_energy": best_energy, "last_info_energy": info.get("energy", None)}, step=ep+1)
             torch.save({"pi": agent.pi.state_dict(), "vf": agent.vf.state_dict(), "log_std": agent.log_std.detach().cpu()}, save)
-        print(f"min energy: {minEnergy}")
+    print(f"min energy: {minEnergy}")
     print(f"Training complete. Best eval energy ~ {best_energy:.4f}")
 
 
-def evaluate_agent(env: QAOAParamEnv, agent: PPOAgent, tries=64, device='cpu'):
+def evaluate_agent(env, agent, tries=64, device='cpu'):
+    import numpy as np
     energies = []
     for _ in range(tries):
         obs, _ = env.reset()
         with torch.no_grad():
-            for t in range(env.cfg.max_steps):
+            if getattr(env, "action_space", None) and env.action_space.shape[0] == 2*env.cfg.p and env.cfg.max_steps == 1:
                 ot = torch.as_tensor(obs, dtype=torch.float32, device=device).unsqueeze(0)
-                # deterministic action: policy mean
                 mu = agent.pi(ot)
                 act = mu.squeeze(0).cpu().numpy()
-                obs, _, term, trunc, info = env.step(act)
-                if term or trunc:
-                    break
+                _, _, _, _, info = env.step(act)
+            else:
+                for t in range(env.cfg.max_steps):
+                    ot = torch.as_tensor(obs, dtype=torch.float32, device=device).unsqueeze(0)
+                    mu = agent.pi(ot)
+                    act = mu.squeeze(0).cpu().numpy()
+                    obs, _, term, trunc, info = env.step(act)
+                    if term or trunc:
+                        break
         energies.append(info.get("energy", np.nan))
     return float(np.nanmean(energies))
 

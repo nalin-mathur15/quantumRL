@@ -1,6 +1,3 @@
-# =============================
-# BEGIN: rlqopt/envs/qaoa_env.py
-# =============================
 import gymnasium as gym
 from gymnasium.spaces import Space, Box
 import gymnasium.spaces as spaces
@@ -15,7 +12,7 @@ from utils.thisthing import qaoa_energy
 class QAOAEnvConfig:
     graph: GraphSpec
     p: int
-    step_scale: float = 0.1        # action multiplier
+    step_scale: float = 0.1
     clip_params: bool = True
     max_steps: int = 64
     use_aer: bool = False
@@ -57,14 +54,10 @@ class QAOAParamEnv(gym.Env):
 
     def step(self, action: np.ndarray):
         action = np.clip(action, self.action_space.low, self.action_space.high)
-
-        # apply step
         if self._params is None:
             raise RuntimeError("Environment parameters not initialized. Call reset() before accessing observation vector.")
         self._params = self._params + self.cfg.step_scale * action
         self._params = (self._params + np.pi) % (2*np.pi) - np.pi
-
-        # energy + shaped reward
         prev_energy = self._last_energy
         energy = self._energy(self._params)
         if prev_energy is None:
@@ -72,12 +65,12 @@ class QAOAParamEnv(gym.Env):
         improv = prev_energy - energy
         self._last_energy = energy
 
-        reward = float(improv)  # encourage immediate improvement
+        reward = float(improv)
         self._t += 1
         terminated = False
         truncated = self._t >= self.cfg.max_steps
         if truncated:
-            reward += -float(energy)  # terminal bonus: prefer low final energy
+            reward += -float(energy)
 
         info = {"energy": float(energy)}
         return self._obs_vec(), reward, terminated, truncated, info
@@ -89,3 +82,37 @@ class QAOAParamEnv(gym.Env):
         betas = params[p:]
         return qaoa_energy(self.cfg.graph.n, self.cfg.graph.edges, p, gammas.tolist(), betas.tolist(),
                            use_aer=self.cfg.use_aer, noise_model=self.cfg.noise, shots=self.cfg.shots)
+
+class QAOAOneShotEnv(gym.Env):
+    """
+    Single-step bandit:
+      - Observation: zeros (or graph stats if you later add them)
+      - Action: full parameter vector [gammas, betas] in R^{2p}
+      - Step terminates immediately. Reward = -energy(params)
+    """
+    metadata = {}
+
+    def __init__(self, cfg: QAOAEnvConfig):
+        super().__init__()
+        self.cfg = cfg
+        self.observation_space = spaces.Box(low=0.0, high=0.0, shape=(1,), dtype=np.float32)
+        self.action_space = spaces.Box(low=-np.pi, high=np.pi, shape=(2*cfg.p,), dtype=np.float32)
+
+    def reset(self, *, seed: int | None = None, options=None):
+        super().reset(seed=seed)
+        return np.zeros((1,), dtype=np.float32), {}
+
+    def step(self, action: np.ndarray):
+        params = (action.astype(np.float32) + np.pi) % (2*np.pi) - np.pi
+        p = self.cfg.p
+        gammas, betas = params[:p], params[p:]
+        energy = qaoa_energy(
+            self.cfg.graph.n, self.cfg.graph.edges, p, gammas.tolist(), betas.tolist(),
+            use_aer=self.cfg.use_aer, noise_model=self.cfg.noise, shots=self.cfg.shots
+        )
+        reward = -float(energy)
+        info = {"energy": float(energy), "params": params}
+        terminated = True
+        truncated = False
+        obs = np.zeros((1,), dtype=np.float32)
+        return obs, reward, terminated, truncated, info

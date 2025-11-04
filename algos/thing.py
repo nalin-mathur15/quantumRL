@@ -1,6 +1,3 @@
-# =============================
-# BEGIN: rlqopt/algos/ppo.py
-# =============================
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -41,7 +38,7 @@ class PPOAgent:
     def __init__(self, cfg: PPOConfig, device: str = "cpu"):
         self.device = device
         self.pi = MLP(cfg.obs_dim, cfg.act_dim, hidden=(128,128))
-        self.log_std = nn.Parameter(torch.full((cfg.act_dim,), -0.3))
+        self.log_std = nn.Parameter(torch.full((cfg.act_dim,), -0.1))
         self.vf = MLP(cfg.obs_dim, 1, hidden=(128,128))
         self.pi.to(device); self.vf.to(device)
         self.opt_pi = optim.Adam(list(self.pi.parameters()) + [self.log_std], lr=cfg.lr)
@@ -73,8 +70,11 @@ class PPOAgent:
         ret = torch.as_tensor(buf['ret'], dtype=torch.float32, device=self.device)
         logp_old = torch.as_tensor(buf['logp'], dtype=torch.float32, device=self.device)
 
-        # Normalize advantages
-        adv = (adv - adv.mean()) / (adv.std() + 1e-8)
+        adv = adv - adv.mean()
+        std = adv.std(unbiased=False)
+        if torch.isnan(std) or std < 1e-8:
+            std = torch.tensor(1.0, device=adv.device)
+        adv = adv / std
 
         for _ in range(cfg.epochs):
             idx = torch.randperm(obs.shape[0], device=self.device)
@@ -86,7 +86,6 @@ class PPOAgent:
                 ratio = torch.exp(lp - lp_old)
                 clip_adv = torch.clamp(ratio, 1-cfg.clip_ratio, 1+cfg.clip_ratio) * a_adv
                 loss_pi = -(torch.min(ratio * a_adv, clip_adv)).mean()
-                # entropy bonus
                 mu = self.pi(o)
                 std = torch.exp(self.log_std)
                 dist = torch.distributions.Normal(mu, std)
